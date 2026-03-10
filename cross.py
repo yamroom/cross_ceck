@@ -11,6 +11,7 @@ python cross.py --template function.txt --params params_u.csv \
         --csv functions_and_crosses.csv --png functions_plot.png \
         --intersections intersections.csv \
         --monotonicity-report monotonicity_report.csv \
+        --check-monotonic \
         --tol 1e-10 --atol-factor 1e-9 --dedup-eps 1e-8 --max-iter 80
 
 輸入檔：
@@ -35,6 +36,7 @@ python cross.py --template function.txt --params params_u.csv \
 - --tol：根搜尋二分法的函數值容忍；--max-iter：最大迭代
 - --atol-factor：切觸/近零判定的自動縮放絕對容忍（依曲線量級自動縮放）
 - --dedup-eps：同一對函數交點去重的相對閾值（對 x 座標）
+- --[no-]check-monotonic：開關單調性檢查、報表輸出與圖上標示
 - 常數模板（例如 c）會自動 broadcast 成整條水平線
 """
 import argparse
@@ -259,6 +261,72 @@ def build_monotonic_summary_zh(row: Dict[str, object]) -> str:
     )
 
 
+def build_monotonic_summary_en(row: Dict[str, object]) -> str:
+    y_min = row["y_min"]
+    y_max = row["y_max"]
+    value_range = f"{y_min:.12g} ~ {y_max:.12g}" if np.isfinite(y_min) and np.isfinite(y_max) else "no finite range"
+
+    if row["monotonic_kind"] == "discontinuous_non_monotonic":
+        return (
+            f"Discontinuous and treated as non-monotonic; "
+            f"finite_points={row['finite_points']}, nonfinite_points={row['nonfinite_points']}, "
+            f"range={value_range}."
+        )
+    if row["monotonic_kind"] == "insufficient_finite_points":
+        return f"Insufficient finite points; finite_points={row['finite_points']}."
+    if row["monotonic_kind"] == "constant":
+        return f"Approximately constant; finite_points={row['finite_points']}, range={value_range}."
+    if row["monotonic_kind"] == "nondecreasing":
+        return f"Nondecreasing; finite_points={row['finite_points']}, range={value_range}."
+    if row["monotonic_kind"] == "nonincreasing":
+        return f"Nonincreasing; finite_points={row['finite_points']}, range={value_range}."
+    return (
+        f"Non-monotonic; finite_points={row['finite_points']}, "
+        f"positive_steps={row['positive_steps']}, negative_steps={row['negative_steps']}, "
+        f"range={value_range}."
+    )
+
+
+def detect_non_monotonic_plot_segments(
+    x_grid: np.ndarray,
+    y: np.ndarray,
+    row: Dict[str, object],
+) -> List[Tuple[int, int]]:
+    if row["monotonic_kind"] != "non_monotonic":
+        return []
+
+    y = np.asarray(y, dtype=float)
+    pair_finite = np.isfinite(y[:-1]) & np.isfinite(y[1:])
+    dy = np.diff(y)
+    atol = float(row["atol_used"])
+    step_signs = np.zeros(len(dy), dtype=int)
+    step_signs[pair_finite & (dy > atol)] = 1
+    step_signs[pair_finite & (dy < -atol)] = -1
+
+    pos_steps = int(row["positive_steps"])
+    neg_steps = int(row["negative_steps"])
+    if pos_steps == 0 or neg_steps == 0:
+        return []
+    if pos_steps == neg_steps:
+        marked = step_signs != 0
+    elif pos_steps > neg_steps:
+        marked = step_signs < 0
+    else:
+        marked = step_signs > 0
+
+    intervals: List[Tuple[int, int]] = []
+    start = None
+    for idx, flag in enumerate(marked):
+        if flag and start is None:
+            start = idx
+        elif (not flag) and start is not None:
+            intervals.append((start, idx + 1))
+            start = None
+    if start is not None:
+        intervals.append((start, len(marked) + 1))
+    return intervals
+
+
 def analyze_monotonicity(
     x_grid: np.ndarray,
     values: Dict[str, np.ndarray],
@@ -351,6 +419,7 @@ def analyze_monotonicity(
             }
         )
         reports[-1]["summary_zh"] = build_monotonic_summary_zh(reports[-1])
+        reports[-1]["summary_en"] = build_monotonic_summary_en(reports[-1])
     return reports
 
 
@@ -533,6 +602,12 @@ def main():
         help="Relative epsilon for de-duplicating intersections of the same pair.",
     )
     ap.add_argument(
+        "--check-monotonic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable or disable monotonicity checks, plot highlighting, and monotonicity report output.",
+    )
+    ap.add_argument(
         "--monotonic-atol-factor",
         type=float,
         default=1e-9,
@@ -567,30 +642,52 @@ def main():
         atol_factor=args.atol_factor,
         dedup_eps=args.dedup_eps,
     )
-    monotonicity = analyze_monotonicity(
-        x_grid,
-        values,
-        atol_factor=args.monotonic_atol_factor,
-    )
+    monotonicity = []
+    if args.check_monotonic:
+        monotonicity = analyze_monotonicity(
+            x_grid,
+            values,
+            atol_factor=args.monotonic_atol_factor,
+        )
 
     df.to_csv(args.csv, index=False, float_format="%.12g")
     print(f"[info] CSV saved to: {os.path.abspath(args.csv)}")
 
-    plt.figure(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(8, 5))
+    monotonicity_by_name = {row["name"]: row for row in monotonicity}
+    highlight_label_added = False
     for name, _ in sorted(param_funcs, key=lambda t: t[0]):
-        plt.plot(df["x"], df[name], label=name)
+        ax.plot(df["x"], df[name], label=name)
+        if args.check_monotonic and name in monotonicity_by_name:
+            highlight_ranges = detect_non_monotonic_plot_segments(
+                x_grid,
+                values[name],
+                monotonicity_by_name[name],
+            )
+            for start, end in highlight_ranges:
+                ax.plot(
+                    x_grid[start:end],
+                    values[name][start:end],
+                    color="crimson",
+                    linewidth=3.0,
+                    alpha=0.9,
+                    solid_capstyle="round",
+                    label="non-monotonic segment" if not highlight_label_added else None,
+                )
+                highlight_label_added = True
     if inters:
         xs = [r[2] for r in inters]
         ys = [r[3] for r in inters]
-        plt.scatter(xs, ys, marker="o")
+        ax.scatter(xs, ys, marker="o")
         for (n1, n2, xr, yr) in inters:
-            plt.annotate(f"{n1}={n2}", xy=(xr, yr), xytext=(5, 5), textcoords="offset points", fontsize=8)
-    plt.xlabel("x")
-    plt.ylabel("f(x)")
-    plt.title("Parametric custom functions and intersections")
-    plt.legend(loc="best")
-    plt.tight_layout()
-    plt.savefig(args.png, dpi=150)
+            ax.annotate(f"{n1}={n2}", xy=(xr, yr), xytext=(5, 5), textcoords="offset points", fontsize=8)
+    ax.set_xlabel("x")
+    ax.set_ylabel("f(x)")
+    ax.set_title("Parametric custom functions and intersections")
+    ax.legend(loc="best")
+    fig.tight_layout()
+    fig.savefig(args.png, dpi=150)
+    plt.close(fig)
     print(f"[info] Plot saved to: {os.path.abspath(args.png)}")
 
     if args.intersections:
@@ -599,17 +696,26 @@ def main():
         ).to_csv(args.intersections, index=False, float_format="%.12g")
         print(f"[info] Intersections saved to: {os.path.abspath(args.intersections)}")
 
-    if args.monotonicity_report:
-        pd.DataFrame(monotonicity).to_csv(args.monotonicity_report, index=False, float_format="%.12g")
+    if args.monotonicity_report and args.check_monotonic:
+        report_rows = [
+            {k: v for k, v in row.items() if not k.endswith("_zh")}
+            for row in monotonicity
+        ]
+        pd.DataFrame(report_rows).to_csv(args.monotonicity_report, index=False, float_format="%.12g")
         print(f"[info] Monotonicity report saved to: {os.path.abspath(args.monotonicity_report)}")
+    elif args.monotonicity_report:
+        print(f"[info] Monotonicity check disabled; skipped report: {os.path.abspath(args.monotonicity_report)}")
 
     print(f"[info] Detected {len(inters)} intersection(s).")
     for (a, b, xr, yr) in inters:
         print(f"  - {a} = {b} at x = {xr:.12g}, y = {yr:.12g}")
 
-    print("[info] 單調性摘要：")
-    for row in monotonicity:
-        print(f"  - {row['name']}：{row['summary_zh']}")
+    if args.check_monotonic:
+        print("[info] 單調性摘要：")
+        for row in monotonicity:
+            print(f"  - {row['name']}：{row['summary_zh']}")
+    else:
+        print("[info] 已停用單調性檢查。")
 
 
 if __name__ == "__main__":
